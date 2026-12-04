@@ -18,6 +18,7 @@ export function createDbMockComponent(): jest.Mocked<IDbComponent> {
     getHistoricalRegistryById: jest.fn(),
     upsertProfileIfNewer: jest.fn(),
     bulkUpsertProfilesIfNewer: jest.fn().mockResolvedValue([]),
+    updateProfilesMetadataOfSameDeployment: jest.fn().mockResolvedValue([]),
     getProfileByPointer: jest.fn(),
     getProfilesByPointers: jest.fn(),
     getLatestProfileTimestamp: jest.fn(),
