@@ -27,6 +27,14 @@ type QueryExecutor = {
   query: <T>(query: SQLStatement) => Promise<{ rows: T[]; rowCount: number | null }>
 }
 
+/**
+ * `pg` returns `bigint` columns as strings, while a profile's timestamps are numbers everywhere else
+ * (Catalyst, lambdas, the API contract). Millisecond timestamps fit in a double without loss.
+ */
+function toProfileDbEntity(row: Sync.ProfileDbEntity): Sync.ProfileDbEntity {
+  return { ...row, timestamp: Number(row.timestamp), localTimestamp: Number(row.localTimestamp) }
+}
+
 export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent {
   async function getSortedRegistriesByOwner(owner: EthAddress): Promise<Registry.DbEntity[]> {
     const query: SQLStatement = SQL`
@@ -532,15 +540,7 @@ export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent
     return (result.rowCount ?? 0) > 0
   }
 
-  /**
-   * `replaceSameTimestamp` lets a write overwrite the row of the same deployment, which is what curating
-   * a profile does: the deployment does not change, what its owner still owns does. A sync write must
-   * not, or re-syncing a deployment would undo its curation.
-   */
-  async function bulkUpsertProfiles(
-    profiles: Sync.ProfileDbEntity[],
-    { replaceSameTimestamp }: { replaceSameTimestamp: boolean }
-  ): Promise<string[]> {
+  async function bulkUpsertProfilesIfNewer(profiles: Sync.ProfileDbEntity[]): Promise<string[]> {
     if (profiles.length === 0) {
       return []
     }
@@ -578,23 +578,47 @@ export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent
         content = EXCLUDED.content,
         metadata = EXCLUDED.metadata,
         local_timestamp = EXCLUDED.local_timestamp
+      WHERE profiles.timestamp < EXCLUDED.timestamp
+      RETURNING pointer
     `
-    query.append(
-      replaceSameTimestamp
-        ? ' WHERE profiles.timestamp <= EXCLUDED.timestamp RETURNING pointer'
-        : ' WHERE profiles.timestamp < EXCLUDED.timestamp RETURNING pointer'
-    )
 
     const result = await pg.query<{ pointer: string }>(query)
     return result.rows.map((row) => row.pointer)
   }
 
-  async function bulkUpsertProfilesIfNewer(profiles: Sync.ProfileDbEntity[]): Promise<string[]> {
-    return bulkUpsertProfiles(profiles, { replaceSameTimestamp: false })
-  }
+  /**
+   * Replaces the avatars of rows that still hold the given deployment (same pointer, entity id and
+   * timestamp), which is what curating a profile changes: the deployment stays, what its owner still holds
+   * does not. Nothing else is touched, so a row stored in full keeps its content and the rest of its
+   * metadata, a row holding another deployment is left alone and no row is inserted. Returns the pointers
+   * whose row was updated.
+   */
+  async function updateProfilesMetadataOfSameDeployment(profiles: Sync.ProfileDbEntity[]): Promise<string[]> {
+    if (profiles.length === 0) {
+      return []
+    }
 
-  async function bulkUpsertProfilesIfNotOlder(profiles: Sync.ProfileDbEntity[]): Promise<string[]> {
-    return bulkUpsertProfiles(profiles, { replaceSameTimestamp: true })
+    const query = SQL`
+      UPDATE profiles
+      SET
+        metadata = jsonb_set(profiles.metadata, '{avatars}', curated.metadata -> 'avatars'),
+        local_timestamp = curated.local_timestamp
+      FROM UNNEST(
+        ${profiles.map((profile) => profile.pointer.toLowerCase())}::varchar[],
+        ${profiles.map((profile) => profile.id)}::varchar[],
+        ${profiles.map((profile) => profile.timestamp)}::bigint[],
+        ${profiles.map((profile) => JSON.stringify(profile.metadata))}::jsonb[],
+        ${profiles.map((profile) => profile.localTimestamp)}::bigint[]
+      ) AS curated(pointer, id, timestamp, metadata, local_timestamp)
+      WHERE
+        profiles.pointer = curated.pointer
+        AND profiles.id = curated.id
+        AND profiles.timestamp = curated.timestamp
+      RETURNING profiles.pointer
+    `
+
+    const result = await pg.query<{ pointer: string }>(query)
+    return result.rows.map((row) => row.pointer)
   }
 
   async function getProfileByPointer(pointer: string): Promise<Sync.ProfileDbEntity | null> {
@@ -609,7 +633,7 @@ export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent
     `
 
     const result = await pg.query<Sync.ProfileDbEntity>(query)
-    return result.rows[0] || null
+    return result.rows[0] ? toProfileDbEntity(result.rows[0]) : null
   }
 
   async function getProfilesByPointers(pointers: string[]): Promise<Sync.ProfileDbEntity[]> {
@@ -628,7 +652,7 @@ export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent
     `
 
     const result = await pg.query<Sync.ProfileDbEntity>(query)
-    return result.rows
+    return result.rows.map(toProfileDbEntity)
   }
 
   async function getLatestProfileTimestamp(): Promise<number | null> {
@@ -1526,7 +1550,7 @@ export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent
     getHistoricalRegistryById,
     upsertProfileIfNewer,
     bulkUpsertProfilesIfNewer,
-    bulkUpsertProfilesIfNotOlder,
+    updateProfilesMetadataOfSameDeployment,
     getProfileByPointer,
     getProfilesByPointers,
     getLatestProfileTimestamp,

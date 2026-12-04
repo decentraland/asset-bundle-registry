@@ -6,7 +6,7 @@ export function createProfilesCacheMockComponent(): IProfilesCacheComponent {
     getMany: jest.fn(),
     setIfNewer: jest.fn(),
     setManyIfNewer: jest.fn(),
-    setManyIfNotOlder: jest.fn(),
+    setManyIfNewerOrSameEntity: jest.fn(),
     has: jest.fn(),
     getAllPointers: jest.fn()
   }

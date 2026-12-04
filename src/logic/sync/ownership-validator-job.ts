@@ -1,6 +1,6 @@
 import { IBaseComponent } from '@well-known-components/interfaces'
 import { AppComponents } from '../../types'
-import { AvatarInfo, Entity, EntityType } from '@dcl/schemas'
+import { Avatar, AvatarInfo, Entity, EntityType, Profile as EntityProfile } from '@dcl/schemas'
 import { Sync } from '../../types'
 import { Profile } from 'dcl-catalyst-client/dist/client/specs/lambdas-client'
 import { interruptibleSleep } from '../../utils/timer'
@@ -29,22 +29,13 @@ export async function createOwnershipValidatorJob(
   let abortController: AbortController | null = null
   let loopPromise: Promise<void> | null = null
 
-  function shouldUpdateProfile(currentStoredProfile: Profile, profileFetched: Profile): boolean {
-    // Different deployment - update if sanitized is newer
-    if (currentStoredProfile.timestamp !== profileFetched.timestamp) {
-      return profileFetched.timestamp! > currentStoredProfile.timestamp!
-    }
-
-    // Same deployment - check for ownership changes (a name transferred away, items removed)
-    if (
-      Boolean(currentStoredProfile.avatars?.[0]?.hasClaimedName) !==
-      Boolean(profileFetched.avatars?.[0]?.hasClaimedName)
-    ) {
+  function hasAvatarOwnershipChanged(original: Avatar | undefined, sanitized: Avatar | undefined): boolean {
+    if (Boolean(original?.hasClaimedName) !== Boolean(sanitized?.hasClaimedName)) {
       return true
     }
 
-    const originalAvatar = currentStoredProfile.avatars?.[0]?.avatar as AvatarInfo
-    const sanitizedAvatar = profileFetched.avatars?.[0]?.avatar as AvatarInfo
+    const originalAvatar = original?.avatar as AvatarInfo | undefined
+    const sanitizedAvatar = sanitized?.avatar as AvatarInfo | undefined
 
     if (!originalAvatar || !sanitizedAvatar) {
       return false
@@ -63,6 +54,91 @@ export async function createOwnershipValidatorJob(
     )
   }
 
+  /** Whether lambdas, which drops what the owner no longer holds, disagrees with the stored deployment. */
+  function hasOwnershipChanged(currentStoredProfile: Profile, profileFetched: Profile): boolean {
+    const originalAvatars = currentStoredProfile.avatars ?? []
+    const sanitizedAvatars = profileFetched.avatars ?? []
+
+    return originalAvatars.some((avatar, index) =>
+      hasAvatarOwnershipChanged(avatar as Avatar, sanitizedAvatars[index] as Avatar | undefined)
+    )
+  }
+
+  /**
+   * The stored deployment with only what ownership decides taken from lambdas: the claimed name, the
+   * wearables and the emotes. Its id, timestamp, content and the rest of its metadata stay as deployed.
+   */
+  function withOwnershipFrom(storedEntity: Entity, profileFetched: Profile): Entity {
+    const metadata = storedEntity.metadata as EntityProfile
+    const fetchedAvatars = profileFetched.avatars ?? []
+
+    return {
+      ...storedEntity,
+      metadata: {
+        ...metadata,
+        avatars: metadata.avatars.map((avatar, index) => {
+          const fetchedAvatar = fetchedAvatars[index]
+
+          if (!fetchedAvatar) {
+            return avatar
+          }
+
+          return {
+            ...avatar,
+            hasClaimedName: Boolean(fetchedAvatar.hasClaimedName),
+            avatar: {
+              ...avatar.avatar,
+              wearables: fetchedAvatar.avatar?.wearables ?? [],
+              emotes: fetchedAvatar.avatar?.emotes ?? []
+            }
+          }
+        })
+      }
+    }
+  }
+
+  type Curation = { kind: 'newer-deployment' | 'same-deployment'; entity: Entity }
+
+  /**
+   * What to write for a cached profile, or undefined when the cache is already right. A newer
+   * deployment replaces it; the same deployment is patched in place. Lambdas serving another deployment
+   * with the same timestamp (a node lagging behind a tie) is skipped, since neither is known to win.
+   */
+  function curate(
+    pointer: string,
+    storedEntity: Entity,
+    storedProfile: Profile,
+    profileFetched: Profile
+  ): Curation | undefined {
+    if (!Number.isFinite(profileFetched.timestamp) || profileFetched.timestamp! < storedEntity.timestamp) {
+      return undefined
+    }
+
+    const fetchedEntity = catalyst.convertLambdasProfileToEntity(profileFetched)
+
+    if (!fetchedEntity) {
+      logger.error('Failed to convert sanitized profile to entity', { pointer })
+      return undefined
+    }
+
+    if (profileFetched.timestamp! > storedEntity.timestamp) {
+      return { kind: 'newer-deployment', entity: fetchedEntity }
+    }
+
+    if (fetchedEntity.id !== storedEntity.id) {
+      logger.warn('Skipping curation, lambdas served another deployment with the same timestamp', {
+        pointer,
+        storedEntityId: storedEntity.id,
+        fetchedEntityId: fetchedEntity.id
+      })
+      return undefined
+    }
+
+    return hasOwnershipChanged(storedProfile, profileFetched)
+      ? { kind: 'same-deployment', entity: withOwnershipFrom(storedEntity, profileFetched) }
+      : undefined
+  }
+
   function prepareDbEntity(profile: Entity): Sync.ProfileDbEntity {
     return {
       id: profile.id,
@@ -73,6 +149,50 @@ export async function createOwnershipValidatorJob(
       metadata: profile.metadata,
       localTimestamp: Date.now()
     }
+  }
+
+  /** A newer deployment is written as `main` always did: newer-only, in the cache and in the database. */
+  async function writeNewerDeployments(entities: Entity[]): Promise<number> {
+    if (entities.length === 0) {
+      return 0
+    }
+
+    // The cache is newer-only on its own, and must move even when another worker already stored the
+    // deployment and the database write below changes nothing
+    profilesCache.setManyIfNewer(entities)
+
+    try {
+      return (await db.bulkUpsertProfilesIfNewer(entities.map(prepareDbEntity))).length
+    } catch (error: any) {
+      logger.error('Failed to bulk upsert profiles', { error: error.message, profileCount: entities.length })
+      return 0
+    }
+  }
+
+  /**
+   * A curated deployment updates the database row first, and only what it accepted reaches the cache: a
+   * cache already holding the curation would hide a failed write from every later cycle.
+   */
+  async function writeCuratedDeployments(entities: Entity[]): Promise<number> {
+    if (entities.length === 0) {
+      return 0
+    }
+
+    let updatedPointers: string[]
+    try {
+      updatedPointers = await db.updateProfilesMetadataOfSameDeployment(entities.map(prepareDbEntity))
+    } catch (error: any) {
+      logger.error('Failed to update curated profiles', { error: error.message, profileCount: entities.length })
+      return 0
+    }
+
+    const accepted = new Set(updatedPointers.map((pointer) => pointer.toLowerCase()))
+    profilesCache.setManyIfNewerOrSameEntity(
+      entities.filter((entity) => accepted.has(entity.pointers[0].toLowerCase()))
+    )
+
+    logger.debug('Updated curated profiles', { attempted: entities.length, actuallyUpdated: updatedPointers.length })
+    return updatedPointers.length
   }
 
   async function fetchAndUpdateProfiles(pointers: string[], abortSignal: AbortSignal): Promise<number> {
@@ -96,8 +216,8 @@ export async function createOwnershipValidatorJob(
       originalProfileMap.set(pointer, mappedProfiles[index])
     })
 
-    const entitiesToUpdate: Entity[] = []
-    const pendingDbUpdates: Sync.ProfileDbEntity[] = []
+    const newerDeployments: Entity[] = []
+    const sameDeployments: Entity[] = []
 
     for (const pointer of pointers) {
       if (abortSignal.aborted) {
@@ -110,6 +230,7 @@ export async function createOwnershipValidatorJob(
         continue
       }
 
+      const storedEntity = cachedMap.get(pointer)
       const originalProfile = originalProfileMap.get(pointer)
       const sanitizedProfile = sanitizedMap.get(pointer.toLowerCase())
 
@@ -118,44 +239,24 @@ export async function createOwnershipValidatorJob(
         continue
       }
 
-      if (originalProfile && shouldUpdateProfile(originalProfile, sanitizedProfile)) {
-        logger.info('Profile update required', { pointer })
+      if (!storedEntity || !originalProfile) {
+        continue
+      }
 
-        const curatedProfile = catalyst.convertLambdasProfileToEntity(sanitizedProfile)
+      const curation = curate(pointer, storedEntity, originalProfile, sanitizedProfile)
 
-        if (!curatedProfile) {
-          logger.error('Failed to convert sanitized profile to entity', { pointer })
-          continue
-        }
-
-        entitiesToUpdate.push(curatedProfile)
-        pendingDbUpdates.push(prepareDbEntity(curatedProfile))
+      if (curation) {
+        logger.info('Profile update required', { pointer, kind: curation.kind })
+        ;(curation.kind === 'newer-deployment' ? newerDeployments : sameDeployments).push(curation.entity)
       }
     }
 
-    // A curated profile usually keeps its deployment timestamp, so a newer-only write would discard it
-    if (entitiesToUpdate.length > 0) {
-      profilesCache.setManyIfNotOlder(entitiesToUpdate)
-    }
+    const [newerWritten, sameWritten] = await Promise.all([
+      writeNewerDeployments(newerDeployments),
+      writeCuratedDeployments(sameDeployments)
+    ])
 
-    if (pendingDbUpdates.length > 0) {
-      try {
-        const updatedPointers = await db.bulkUpsertProfilesIfNotOlder(pendingDbUpdates)
-        logger.debug('Bulk upserted profiles', {
-          attempted: pendingDbUpdates.length,
-          actuallyUpdated: updatedPointers.length
-        })
-        return updatedPointers.length
-      } catch (error: any) {
-        logger.error('Failed to bulk upsert profiles', {
-          error: error.message,
-          profileCount: pendingDbUpdates.length
-        })
-        return 0
-      }
-    }
-
-    return pendingDbUpdates.length
+    return newerWritten + sameWritten
   }
 
   function splitIntoBatches<T>(items: T[], batchSize: number): T[][] {

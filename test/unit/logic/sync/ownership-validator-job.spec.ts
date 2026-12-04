@@ -147,8 +147,9 @@ describe('ownership validator job', () => {
 
           // note: there is no way to delete profiles from Catalyst
           it('should not update any profiles', () => {
-            expect(mockProfilesCache.setManyIfNotOlder).not.toHaveBeenCalled()
-            expect(mockDb.bulkUpsertProfilesIfNotOlder).not.toHaveBeenCalled()
+            expect(mockProfilesCache.setManyIfNewerOrSameEntity).not.toHaveBeenCalled()
+            expect(mockDb.updateProfilesMetadataOfSameDeployment).not.toHaveBeenCalled()
+            expect(mockDb.bulkUpsertProfilesIfNewer).not.toHaveBeenCalled()
           })
         })
 
@@ -199,8 +200,9 @@ describe('ownership validator job', () => {
             })
 
             it('should not update any profiles', () => {
-              expect(mockProfilesCache.setManyIfNotOlder).not.toHaveBeenCalled()
-              expect(mockDb.bulkUpsertProfilesIfNotOlder).not.toHaveBeenCalled()
+              expect(mockProfilesCache.setManyIfNewerOrSameEntity).not.toHaveBeenCalled()
+              expect(mockDb.updateProfilesMetadataOfSameDeployment).not.toHaveBeenCalled()
+              expect(mockDb.bulkUpsertProfilesIfNewer).not.toHaveBeenCalled()
             })
           })
 
@@ -239,13 +241,18 @@ describe('ownership validator job', () => {
                   metadata: fetchedProfile
                 })
               )
+              ;(mockDb.bulkUpsertProfilesIfNewer as jest.Mock).mockResolvedValueOnce([pointers[0]])
 
               await component.start?.(createStartOptions())
               await jest.advanceTimersByTimeAsync(0)
             })
 
+            it('should not use the same-deployment write, which could replace a fully synced row', () => {
+              expect(mockDb.updateProfilesMetadataOfSameDeployment).not.toHaveBeenCalled()
+            })
+
             it('should update profile in cache with entity constructed from lambdas profile', () => {
-              expect(mockProfilesCache.setManyIfNotOlder).toHaveBeenCalledWith([
+              expect(mockProfilesCache.setManyIfNewer).toHaveBeenCalledWith([
                 expect.objectContaining({
                   id: newEntityId,
                   timestamp: 2000,
@@ -255,7 +262,7 @@ describe('ownership validator job', () => {
             })
 
             it('should update profile in db via bulk upsert', () => {
-              expect(mockDb.bulkUpsertProfilesIfNotOlder).toHaveBeenCalledWith([
+              expect(mockDb.bulkUpsertProfilesIfNewer).toHaveBeenCalledWith([
                 expect.objectContaining({
                   id: newEntityId,
                   pointer: pointers[0],
@@ -265,9 +272,34 @@ describe('ownership validator job', () => {
             })
           })
 
+          describe('and another worker already stored the newer deployment', () => {
+            let newerEntity: Entity
+
+            beforeEach(async () => {
+              const fetchedProfile = createTestProfile({
+                timestamp: 2000,
+                avatars: [createFullAvatar({ userId: pointers[0], ethAddress: pointers[0] }, 'bafkreinewer')]
+              })
+              newerEntity = createProfileEntity({ id: 'bafkreinewer', timestamp: 2000, pointers: [pointers[0]] })
+              ;(mockProfilesCache.getAllPointers as jest.Mock).mockReturnValueOnce(pointers)
+              ;(mockProfilesCache.getMany as jest.Mock).mockReturnValueOnce(new Map([[pointers[0], storedEntity]]))
+              ;(mockCatalyst.getProfiles as jest.Mock).mockResolvedValueOnce(new Map([[pointers[0], fetchedProfile]]))
+              ;(mockCatalyst.convertLambdasProfileToEntity as jest.Mock).mockReturnValueOnce(newerEntity)
+              // The row is already there, so the newer-only upsert changes nothing
+              ;(mockDb.bulkUpsertProfilesIfNewer as jest.Mock).mockResolvedValueOnce([])
+
+              await component.start?.(createStartOptions())
+              await jest.advanceTimersByTimeAsync(0)
+            })
+
+            it('should still move the cache to the newer deployment', () => {
+              expect(mockProfilesCache.setManyIfNewer).toHaveBeenCalledWith([newerEntity])
+            })
+          })
+
           describe('and fetched profile has different wearables', () => {
             let fetchedProfile: Profile
-            const entityId = 'bafkreifetchedentity'
+            const entityId = 'bafkreistoredentity'
 
             beforeEach(async () => {
               fetchedProfile = createTestProfile({
@@ -300,13 +332,14 @@ describe('ownership validator job', () => {
                   metadata: fetchedProfile
                 })
               )
+              ;(mockDb.updateProfilesMetadataOfSameDeployment as jest.Mock).mockResolvedValueOnce([pointers[0]])
 
               await component.start?.(createStartOptions())
               await jest.advanceTimersByTimeAsync(0)
             })
 
             it('should update the profile in cache', () => {
-              expect(mockProfilesCache.setManyIfNotOlder).toHaveBeenCalledWith([
+              expect(mockProfilesCache.setManyIfNewerOrSameEntity).toHaveBeenCalledWith([
                 expect.objectContaining({
                   id: entityId,
                   timestamp: 1000
@@ -315,7 +348,7 @@ describe('ownership validator job', () => {
             })
 
             it('should update the profile in db via bulk upsert', () => {
-              expect(mockDb.bulkUpsertProfilesIfNotOlder).toHaveBeenCalledWith([
+              expect(mockDb.updateProfilesMetadataOfSameDeployment).toHaveBeenCalledWith([
                 expect.objectContaining({
                   id: entityId,
                   pointer: pointers[0],
@@ -336,7 +369,7 @@ describe('ownership validator job', () => {
 
           describe('and fetched profile has different emotes', () => {
             let fetchedProfile: Profile
-            const entityId = 'bafkreifetchedentity'
+            const entityId = 'bafkreistoredentity'
 
             beforeEach(async () => {
               fetchedProfile = createTestProfile({
@@ -369,13 +402,14 @@ describe('ownership validator job', () => {
                   metadata: fetchedProfile
                 })
               )
+              ;(mockDb.updateProfilesMetadataOfSameDeployment as jest.Mock).mockResolvedValueOnce([pointers[0]])
 
               await component.start?.(createStartOptions())
               await jest.advanceTimersByTimeAsync(0)
             })
 
             it('should update the profile in cache', () => {
-              expect(mockProfilesCache.setManyIfNotOlder).toHaveBeenCalledWith([
+              expect(mockProfilesCache.setManyIfNewerOrSameEntity).toHaveBeenCalledWith([
                 expect.objectContaining({
                   id: entityId,
                   timestamp: 1000
@@ -384,7 +418,7 @@ describe('ownership validator job', () => {
             })
 
             it('should update the profile in db via bulk upsert', () => {
-              expect(mockDb.bulkUpsertProfilesIfNotOlder).toHaveBeenCalledWith([
+              expect(mockDb.updateProfilesMetadataOfSameDeployment).toHaveBeenCalledWith([
                 expect.objectContaining({
                   id: entityId,
                   pointer: pointers[0],
@@ -411,6 +445,7 @@ describe('ownership validator job', () => {
               const storedAvatar = (storedEntity.metadata as Profile).avatars[0]
               storedEntity = {
                 ...storedEntity,
+                content: [{ file: 'body.png', hash: 'bafkreibody' }],
                 metadata: { avatars: [{ ...storedAvatar, name: 'Brai', hasClaimedName: true }] }
               }
               fetchedProfile = createTestProfile({
@@ -445,13 +480,14 @@ describe('ownership validator job', () => {
                   metadata: fetchedProfile
                 })
               )
+              ;(mockDb.updateProfilesMetadataOfSameDeployment as jest.Mock).mockResolvedValueOnce([pointers[0]])
 
               await component.start?.(createStartOptions())
               await jest.advanceTimersByTimeAsync(0)
             })
 
             it('should replace the cached profile of the same deployment with the unclaimed name', () => {
-              expect(mockProfilesCache.setManyIfNotOlder).toHaveBeenCalledWith([
+              expect(mockProfilesCache.setManyIfNewerOrSameEntity).toHaveBeenCalledWith([
                 expect.objectContaining({
                   id: entityId,
                   timestamp: 1000,
@@ -462,8 +498,14 @@ describe('ownership validator job', () => {
               ])
             })
 
+            it('should keep the content of the stored deployment instead of the rebuilt entity', () => {
+              expect(mockDb.updateProfilesMetadataOfSameDeployment).toHaveBeenCalledWith([
+                expect.objectContaining({ content: [{ file: 'body.png', hash: 'bafkreibody' }] })
+              ])
+            })
+
             it('should replace the stored profile of the same deployment with the unclaimed name', () => {
-              expect(mockDb.bulkUpsertProfilesIfNotOlder).toHaveBeenCalledWith([
+              expect(mockDb.updateProfilesMetadataOfSameDeployment).toHaveBeenCalledWith([
                 expect.objectContaining({
                   id: entityId,
                   pointer: pointers[0],
@@ -497,14 +539,195 @@ describe('ownership validator job', () => {
               ;(mockProfilesCache.getAllPointers as jest.Mock).mockReturnValueOnce(pointers)
               ;(mockProfilesCache.getMany as jest.Mock).mockReturnValueOnce(new Map([[pointers[0], storedEntity]]))
               ;(mockCatalyst.getProfiles as jest.Mock).mockResolvedValueOnce(new Map([[pointers[0], fetchedProfile]]))
+              // Same deployment, so only the ownership comparison can decide whether to write
+              ;(mockCatalyst.convertLambdasProfileToEntity as jest.Mock).mockReturnValueOnce(
+                createProfileEntity({ id: storedEntity.id, timestamp: 1000, pointers: [pointers[0]] })
+              )
+              ;(mockDb.updateProfilesMetadataOfSameDeployment as jest.Mock).mockResolvedValueOnce([pointers[0]])
 
               await component.start?.(createStartOptions())
               await jest.advanceTimersByTimeAsync(0)
             })
 
             it('should not treat the missing flag as an ownership change', () => {
-              expect(mockProfilesCache.setManyIfNotOlder).not.toHaveBeenCalled()
-              expect(mockDb.bulkUpsertProfilesIfNotOlder).not.toHaveBeenCalled()
+              expect(mockProfilesCache.setManyIfNewerOrSameEntity).not.toHaveBeenCalled()
+              expect(mockDb.updateProfilesMetadataOfSameDeployment).not.toHaveBeenCalled()
+              expect(mockDb.bulkUpsertProfilesIfNewer).not.toHaveBeenCalled()
+            })
+          })
+
+          describe('and the curated profile of the same deployment needs writing', () => {
+            let fetchedProfile: Profile
+
+            beforeEach(() => {
+              const storedAvatar = (storedEntity.metadata as Profile).avatars[0]
+              storedEntity = {
+                ...storedEntity,
+                metadata: { avatars: [{ ...storedAvatar, hasClaimedName: true }] }
+              }
+              fetchedProfile = createTestProfile({
+                timestamp: 1000,
+                avatars: [
+                  createFullAvatar({
+                    userId: pointers[0],
+                    hasClaimedName: false,
+                    avatar: createAvatarInfo({
+                      wearables: ['urn:decentraland:matic:collections-v2:0x1:0'],
+                      emotes: [{ urn: 'urn:decentraland:matic:collections-v2:0x2:0', slot: 0 }]
+                    })
+                  })
+                ]
+              })
+              ;(mockProfilesCache.getAllPointers as jest.Mock).mockReturnValueOnce(pointers)
+              ;(mockProfilesCache.getMany as jest.Mock).mockReturnValueOnce(new Map([[pointers[0], storedEntity]]))
+              ;(mockCatalyst.getProfiles as jest.Mock).mockResolvedValueOnce(new Map([[pointers[0], fetchedProfile]]))
+            })
+
+            describe('and lambdas serves another deployment with the same timestamp', () => {
+              beforeEach(async () => {
+                ;(mockCatalyst.convertLambdasProfileToEntity as jest.Mock).mockReturnValueOnce(
+                  createProfileEntity({ id: 'bafkreianotherdeployment', timestamp: 1000, pointers: [pointers[0]] })
+                )
+
+                await component.start?.(createStartOptions())
+                await jest.advanceTimersByTimeAsync(0)
+              })
+
+              it('should write nothing, since neither deployment is known to win the tie', () => {
+                expect(mockDb.updateProfilesMetadataOfSameDeployment).not.toHaveBeenCalled()
+                expect(mockDb.bulkUpsertProfilesIfNewer).not.toHaveBeenCalled()
+                expect(mockProfilesCache.setManyIfNewerOrSameEntity).not.toHaveBeenCalled()
+              })
+            })
+
+            describe('and the database write fails', () => {
+              beforeEach(async () => {
+                ;(mockCatalyst.convertLambdasProfileToEntity as jest.Mock).mockReturnValueOnce(
+                  createProfileEntity({ id: storedEntity.id, timestamp: 1000, pointers: [pointers[0]] })
+                )
+                ;(mockDb.updateProfilesMetadataOfSameDeployment as jest.Mock).mockRejectedValueOnce(
+                  new Error('db down')
+                )
+
+                await component.start?.(createStartOptions())
+                await jest.advanceTimersByTimeAsync(0)
+              })
+
+              it('should leave the cache untouched', () => {
+                expect(mockProfilesCache.setManyIfNewerOrSameEntity).not.toHaveBeenCalled()
+              })
+
+              describe('and the next cycle runs with the database back', () => {
+                beforeEach(async () => {
+                  // The cache still holds the uncurated profile, so the next cycle finds the same change
+                  ;(mockProfilesCache.getAllPointers as jest.Mock).mockReturnValueOnce(pointers)
+                  ;(mockProfilesCache.getMany as jest.Mock).mockReturnValueOnce(new Map([[pointers[0], storedEntity]]))
+                  ;(mockCatalyst.getProfiles as jest.Mock).mockResolvedValueOnce(
+                    new Map([[pointers[0], fetchedProfile]])
+                  )
+                  ;(mockCatalyst.convertLambdasProfileToEntity as jest.Mock).mockReturnValueOnce(
+                    createProfileEntity({ id: storedEntity.id, timestamp: 1000, pointers: [pointers[0]] })
+                  )
+                  ;(mockDb.updateProfilesMetadataOfSameDeployment as jest.Mock).mockResolvedValueOnce([pointers[0]])
+
+                  await jest.advanceTimersByTimeAsync(FIVE_MINUTES_MS + 1000)
+                })
+
+                it('should retry the write and publish the curated profile once it is accepted', () => {
+                  expect(mockDb.updateProfilesMetadataOfSameDeployment).toHaveBeenCalledTimes(2)
+                  expect(mockProfilesCache.setManyIfNewerOrSameEntity).toHaveBeenCalledWith([
+                    expect.objectContaining({
+                      id: storedEntity.id,
+                      metadata: expect.objectContaining({
+                        avatars: [expect.objectContaining({ hasClaimedName: false })]
+                      })
+                    })
+                  ])
+                })
+              })
+            })
+
+            describe('and the database row no longer holds that deployment', () => {
+              beforeEach(async () => {
+                ;(mockCatalyst.convertLambdasProfileToEntity as jest.Mock).mockReturnValueOnce(
+                  createProfileEntity({ id: storedEntity.id, timestamp: 1000, pointers: [pointers[0]] })
+                )
+                ;(mockDb.updateProfilesMetadataOfSameDeployment as jest.Mock).mockResolvedValueOnce([])
+
+                await component.start?.(createStartOptions())
+                await jest.advanceTimersByTimeAsync(0)
+              })
+
+              it('should not publish the rejected profile to the cache', () => {
+                expect(mockProfilesCache.setManyIfNewerOrSameEntity).toHaveBeenCalledWith([])
+              })
+            })
+          })
+
+          describe('and each avatar lost something different', () => {
+            beforeEach(async () => {
+              const storedAvatar = (storedEntity.metadata as Profile).avatars[0]
+              storedEntity = {
+                ...storedEntity,
+                metadata: {
+                  avatars: [
+                    { ...storedAvatar, hasClaimedName: false },
+                    { ...storedAvatar, hasClaimedName: true }
+                  ]
+                }
+              }
+              const fetchedProfile = createTestProfile({
+                timestamp: 1000,
+                avatars: [
+                  // The first avatar lost a wearable, the second one its claimed name
+                  { ...storedAvatar, hasClaimedName: false, avatar: { ...storedAvatar.avatar, wearables: [] } },
+                  { ...storedAvatar, hasClaimedName: false }
+                ]
+              })
+              ;(mockProfilesCache.getAllPointers as jest.Mock).mockReturnValueOnce(pointers)
+              ;(mockProfilesCache.getMany as jest.Mock).mockReturnValueOnce(new Map([[pointers[0], storedEntity]]))
+              ;(mockCatalyst.getProfiles as jest.Mock).mockResolvedValueOnce(new Map([[pointers[0], fetchedProfile]]))
+              ;(mockCatalyst.convertLambdasProfileToEntity as jest.Mock).mockReturnValueOnce(
+                createProfileEntity({ id: storedEntity.id, timestamp: 1000, pointers: [pointers[0]] })
+              )
+              ;(mockDb.updateProfilesMetadataOfSameDeployment as jest.Mock).mockResolvedValueOnce([pointers[0]])
+
+              await component.start?.(createStartOptions())
+              await jest.advanceTimersByTimeAsync(0)
+            })
+
+            it('should patch every avatar of the stored deployment', () => {
+              expect(mockDb.updateProfilesMetadataOfSameDeployment).toHaveBeenCalledWith([
+                expect.objectContaining({
+                  metadata: expect.objectContaining({
+                    avatars: [
+                      expect.objectContaining({ avatar: expect.objectContaining({ wearables: [] }) }),
+                      expect.objectContaining({ hasClaimedName: false })
+                    ]
+                  })
+                })
+              ])
+            })
+          })
+
+          describe('and lambdas serves an older deployment than the cached one', () => {
+            beforeEach(async () => {
+              const fetchedProfile = createTestProfile({
+                timestamp: 500,
+                avatars: [createFullAvatar({ userId: pointers[0], hasClaimedName: true })]
+              })
+              ;(mockProfilesCache.getAllPointers as jest.Mock).mockReturnValueOnce(pointers)
+              ;(mockProfilesCache.getMany as jest.Mock).mockReturnValueOnce(new Map([[pointers[0], storedEntity]]))
+              ;(mockCatalyst.getProfiles as jest.Mock).mockResolvedValueOnce(new Map([[pointers[0], fetchedProfile]]))
+
+              await component.start?.(createStartOptions())
+              await jest.advanceTimersByTimeAsync(0)
+            })
+
+            it('should not convert or write it', () => {
+              expect(mockCatalyst.convertLambdasProfileToEntity).not.toHaveBeenCalled()
+              expect(mockDb.updateProfilesMetadataOfSameDeployment).not.toHaveBeenCalled()
+              expect(mockDb.bulkUpsertProfilesIfNewer).not.toHaveBeenCalled()
             })
           })
 
@@ -539,8 +762,10 @@ describe('ownership validator job', () => {
             })
 
             it('should not update the profile in cache or db', () => {
-              expect(mockProfilesCache.setManyIfNotOlder).not.toHaveBeenCalled()
-              expect(mockDb.bulkUpsertProfilesIfNotOlder).not.toHaveBeenCalled()
+              expect(mockProfilesCache.setManyIfNewer).not.toHaveBeenCalled()
+              expect(mockProfilesCache.setManyIfNewerOrSameEntity).not.toHaveBeenCalled()
+              expect(mockDb.bulkUpsertProfilesIfNewer).not.toHaveBeenCalled()
+              expect(mockDb.updateProfilesMetadataOfSameDeployment).not.toHaveBeenCalled()
             })
           })
         })
@@ -779,8 +1004,9 @@ describe('ownership validator job', () => {
       })
 
       it('should not update any profiles', () => {
-        expect(mockProfilesCache.setManyIfNotOlder).not.toHaveBeenCalled()
-        expect(mockDb.bulkUpsertProfilesIfNotOlder).not.toHaveBeenCalled()
+        expect(mockProfilesCache.setManyIfNewerOrSameEntity).not.toHaveBeenCalled()
+        expect(mockDb.updateProfilesMetadataOfSameDeployment).not.toHaveBeenCalled()
+        expect(mockDb.bulkUpsertProfilesIfNewer).not.toHaveBeenCalled()
       })
 
       it('should continue processing and not crash', async () => {

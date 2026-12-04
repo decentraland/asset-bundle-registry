@@ -109,7 +109,7 @@ describe('profiles cache', () => {
     })
   })
 
-  describe('when replacing a cached profile with setManyIfNotOlder', () => {
+  describe('when replacing a cached profile with setManyIfNewerOrSameEntity', () => {
     let cached: Entity
 
     beforeEach(() => {
@@ -117,12 +117,12 @@ describe('profiles cache', () => {
       cacheMock.get.mockReturnValue({ profile: cached, localTimestamp: 1 })
     })
 
-    describe('and the incoming profile has the same timestamp', () => {
+    describe('and the incoming profile is the same deployment', () => {
       let curated: Entity
 
       beforeEach(() => {
-        curated = createProfileEntity({ id: 'curated', timestamp: 2, pointers: ['0xABC'] })
-        component.setManyIfNotOlder([curated])
+        curated = createProfileEntity({ id: 'cached', timestamp: 2, pointers: ['0xABC'] })
+        component.setManyIfNewerOrSameEntity([curated])
       })
 
       it('should replace the cached entry under the lowercased pointer', () => {
@@ -135,7 +135,7 @@ describe('profiles cache', () => {
 
       beforeEach(() => {
         newer = createProfileEntity({ id: 'newer', timestamp: 3, pointers: ['0xabc'] })
-        component.setManyIfNotOlder([newer])
+        component.setManyIfNewerOrSameEntity([newer])
       })
 
       it('should replace the cached entry', () => {
@@ -143,9 +143,19 @@ describe('profiles cache', () => {
       })
     })
 
+    describe('and the incoming profile is another deployment with the same timestamp', () => {
+      beforeEach(() => {
+        component.setManyIfNewerOrSameEntity([createProfileEntity({ id: 'other', timestamp: 2, pointers: ['0xabc'] })])
+      })
+
+      it('should keep the cached entry', () => {
+        expect(cacheMock.set).not.toHaveBeenCalled()
+      })
+    })
+
     describe('and the incoming profile is older than the cached one', () => {
       beforeEach(() => {
-        component.setManyIfNotOlder([createProfileEntity({ id: 'older', timestamp: 1, pointers: ['0xabc'] })])
+        component.setManyIfNewerOrSameEntity([createProfileEntity({ id: 'older', timestamp: 1, pointers: ['0xabc'] })])
       })
 
       it('should keep the cached entry', () => {
@@ -155,7 +165,7 @@ describe('profiles cache', () => {
 
     describe('and the incoming profile has no pointers', () => {
       beforeEach(() => {
-        component.setManyIfNotOlder([createProfileEntity({ id: 'no-pointer', timestamp: 3, pointers: [] })])
+        component.setManyIfNewerOrSameEntity([createProfileEntity({ id: 'no-pointer', timestamp: 3, pointers: [] })])
       })
 
       it('should not write anything', () => {
@@ -165,7 +175,7 @@ describe('profiles cache', () => {
 
     describe('and the same-timestamp profile is written with setManyIfNewer instead', () => {
       beforeEach(() => {
-        component.setManyIfNewer([createProfileEntity({ id: 'curated', timestamp: 2, pointers: ['0xabc'] })])
+        component.setManyIfNewer([createProfileEntity({ id: 'cached', timestamp: 2, pointers: ['0xabc'] })])
       })
 
       it('should keep the cached entry, so a sync write cannot undo a curation', () => {
