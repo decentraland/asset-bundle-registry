@@ -532,7 +532,15 @@ export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent
     return (result.rowCount ?? 0) > 0
   }
 
-  async function bulkUpsertProfilesIfNewer(profiles: Sync.ProfileDbEntity[]): Promise<string[]> {
+  /**
+   * `replaceSameTimestamp` lets a write overwrite the row of the same deployment, which is what curating
+   * a profile does: the deployment does not change, what its owner still owns does. A sync write must
+   * not, or re-syncing a deployment would undo its curation.
+   */
+  async function bulkUpsertProfiles(
+    profiles: Sync.ProfileDbEntity[],
+    { replaceSameTimestamp }: { replaceSameTimestamp: boolean }
+  ): Promise<string[]> {
     if (profiles.length === 0) {
       return []
     }
@@ -570,12 +578,23 @@ export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent
         content = EXCLUDED.content,
         metadata = EXCLUDED.metadata,
         local_timestamp = EXCLUDED.local_timestamp
-      WHERE profiles.timestamp < EXCLUDED.timestamp
-      RETURNING pointer
     `
+    query.append(
+      replaceSameTimestamp
+        ? ' WHERE profiles.timestamp <= EXCLUDED.timestamp RETURNING pointer'
+        : ' WHERE profiles.timestamp < EXCLUDED.timestamp RETURNING pointer'
+    )
 
     const result = await pg.query<{ pointer: string }>(query)
     return result.rows.map((row) => row.pointer)
+  }
+
+  async function bulkUpsertProfilesIfNewer(profiles: Sync.ProfileDbEntity[]): Promise<string[]> {
+    return bulkUpsertProfiles(profiles, { replaceSameTimestamp: false })
+  }
+
+  async function bulkUpsertProfilesIfNotOlder(profiles: Sync.ProfileDbEntity[]): Promise<string[]> {
+    return bulkUpsertProfiles(profiles, { replaceSameTimestamp: true })
   }
 
   async function getProfileByPointer(pointer: string): Promise<Sync.ProfileDbEntity | null> {
@@ -1507,6 +1526,7 @@ export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent
     getHistoricalRegistryById,
     upsertProfileIfNewer,
     bulkUpsertProfilesIfNewer,
+    bulkUpsertProfilesIfNotOlder,
     getProfileByPointer,
     getProfilesByPointers,
     getLatestProfileTimestamp,

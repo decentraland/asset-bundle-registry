@@ -35,7 +35,14 @@ export async function createOwnershipValidatorJob(
       return profileFetched.timestamp! > currentStoredProfile.timestamp!
     }
 
-    // Same deployment - check for ownership changes (items removed)
+    // Same deployment - check for ownership changes (a name transferred away, items removed)
+    if (
+      Boolean(currentStoredProfile.avatars?.[0]?.hasClaimedName) !==
+      Boolean(profileFetched.avatars?.[0]?.hasClaimedName)
+    ) {
+      return true
+    }
+
     const originalAvatar = currentStoredProfile.avatars?.[0]?.avatar as AvatarInfo
     const sanitizedAvatar = profileFetched.avatars?.[0]?.avatar as AvatarInfo
 
@@ -126,13 +133,14 @@ export async function createOwnershipValidatorJob(
       }
     }
 
+    // A curated profile usually keeps its deployment timestamp, so a newer-only write would discard it
     if (entitiesToUpdate.length > 0) {
-      profilesCache.setManyIfNewer(entitiesToUpdate)
+      profilesCache.setManyIfNotOlder(entitiesToUpdate)
     }
 
     if (pendingDbUpdates.length > 0) {
       try {
-        const updatedPointers = await db.bulkUpsertProfilesIfNewer(pendingDbUpdates)
+        const updatedPointers = await db.bulkUpsertProfilesIfNotOlder(pendingDbUpdates)
         logger.debug('Bulk upserted profiles', {
           attempted: pendingDbUpdates.length,
           actuallyUpdated: updatedPointers.length

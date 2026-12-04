@@ -77,6 +77,27 @@ export function createProfilesCacheComponent(
     }
   }
 
+  /**
+   * Like `setManyIfNewer`, but also replaces the entry of the same deployment. Curating a profile
+   * keeps its deployment timestamp and changes what it carries, so a newer-only write would drop it.
+   */
+  function setManyIfNotOlder(profiles: Entity[]): void {
+    for (const profile of profiles) {
+      if (profile.pointers.length === 0) {
+        continue
+      }
+
+      const key = profile.pointers[0].toLowerCase()
+      const existing = cache.get(key)
+
+      if (existing && existing.profile.timestamp > profile.timestamp) {
+        continue
+      }
+
+      cache.set(key, { profile, localTimestamp: Date.now() })
+    }
+  }
+
   function has(pointer: string): boolean {
     return cache.has(pointer.toLowerCase())
   }
@@ -90,6 +111,7 @@ export function createProfilesCacheComponent(
     getMany,
     setIfNewer,
     setManyIfNewer,
+    setManyIfNotOlder,
     has,
     getAllPointers
   }

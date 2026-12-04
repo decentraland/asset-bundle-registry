@@ -147,8 +147,8 @@ describe('ownership validator job', () => {
 
           // note: there is no way to delete profiles from Catalyst
           it('should not update any profiles', () => {
-            expect(mockProfilesCache.setManyIfNewer).not.toHaveBeenCalled()
-            expect(mockDb.bulkUpsertProfilesIfNewer).not.toHaveBeenCalled()
+            expect(mockProfilesCache.setManyIfNotOlder).not.toHaveBeenCalled()
+            expect(mockDb.bulkUpsertProfilesIfNotOlder).not.toHaveBeenCalled()
           })
         })
 
@@ -199,8 +199,8 @@ describe('ownership validator job', () => {
             })
 
             it('should not update any profiles', () => {
-              expect(mockProfilesCache.setManyIfNewer).not.toHaveBeenCalled()
-              expect(mockDb.bulkUpsertProfilesIfNewer).not.toHaveBeenCalled()
+              expect(mockProfilesCache.setManyIfNotOlder).not.toHaveBeenCalled()
+              expect(mockDb.bulkUpsertProfilesIfNotOlder).not.toHaveBeenCalled()
             })
           })
 
@@ -245,7 +245,7 @@ describe('ownership validator job', () => {
             })
 
             it('should update profile in cache with entity constructed from lambdas profile', () => {
-              expect(mockProfilesCache.setManyIfNewer).toHaveBeenCalledWith([
+              expect(mockProfilesCache.setManyIfNotOlder).toHaveBeenCalledWith([
                 expect.objectContaining({
                   id: newEntityId,
                   timestamp: 2000,
@@ -255,7 +255,7 @@ describe('ownership validator job', () => {
             })
 
             it('should update profile in db via bulk upsert', () => {
-              expect(mockDb.bulkUpsertProfilesIfNewer).toHaveBeenCalledWith([
+              expect(mockDb.bulkUpsertProfilesIfNotOlder).toHaveBeenCalledWith([
                 expect.objectContaining({
                   id: newEntityId,
                   pointer: pointers[0],
@@ -306,7 +306,7 @@ describe('ownership validator job', () => {
             })
 
             it('should update the profile in cache', () => {
-              expect(mockProfilesCache.setManyIfNewer).toHaveBeenCalledWith([
+              expect(mockProfilesCache.setManyIfNotOlder).toHaveBeenCalledWith([
                 expect.objectContaining({
                   id: entityId,
                   timestamp: 1000
@@ -315,7 +315,7 @@ describe('ownership validator job', () => {
             })
 
             it('should update the profile in db via bulk upsert', () => {
-              expect(mockDb.bulkUpsertProfilesIfNewer).toHaveBeenCalledWith([
+              expect(mockDb.bulkUpsertProfilesIfNotOlder).toHaveBeenCalledWith([
                 expect.objectContaining({
                   id: entityId,
                   pointer: pointers[0],
@@ -375,7 +375,7 @@ describe('ownership validator job', () => {
             })
 
             it('should update the profile in cache', () => {
-              expect(mockProfilesCache.setManyIfNewer).toHaveBeenCalledWith([
+              expect(mockProfilesCache.setManyIfNotOlder).toHaveBeenCalledWith([
                 expect.objectContaining({
                   id: entityId,
                   timestamp: 1000
@@ -384,7 +384,7 @@ describe('ownership validator job', () => {
             })
 
             it('should update the profile in db via bulk upsert', () => {
-              expect(mockDb.bulkUpsertProfilesIfNewer).toHaveBeenCalledWith([
+              expect(mockDb.bulkUpsertProfilesIfNotOlder).toHaveBeenCalledWith([
                 expect.objectContaining({
                   id: entityId,
                   pointer: pointers[0],
@@ -400,6 +400,111 @@ describe('ownership validator job', () => {
                   })
                 })
               ])
+            })
+          })
+
+          describe('and the stored profile claims a name its owner no longer holds', () => {
+            let fetchedProfile: Profile
+            const entityId = 'bafkreistoredentity'
+
+            beforeEach(async () => {
+              const storedAvatar = (storedEntity.metadata as Profile).avatars[0]
+              storedEntity = {
+                ...storedEntity,
+                metadata: { avatars: [{ ...storedAvatar, name: 'Brai', hasClaimedName: true }] }
+              }
+              fetchedProfile = createTestProfile({
+                timestamp: 1000,
+                avatars: [
+                  createFullAvatar(
+                    {
+                      userId: pointers[0],
+                      ethAddress: pointers[0],
+                      name: 'Brai',
+                      hasClaimedName: false,
+                      avatar: createAvatarInfo(
+                        {
+                          wearables: ['urn:decentraland:matic:collections-v2:0x1:0'],
+                          emotes: [{ urn: 'urn:decentraland:matic:collections-v2:0x2:0', slot: 0 }]
+                        },
+                        entityId
+                      )
+                    },
+                    entityId
+                  )
+                ]
+              })
+              ;(mockProfilesCache.getAllPointers as jest.Mock).mockReturnValueOnce(pointers)
+              ;(mockProfilesCache.getMany as jest.Mock).mockReturnValueOnce(new Map([[pointers[0], storedEntity]]))
+              ;(mockCatalyst.getProfiles as jest.Mock).mockResolvedValueOnce(new Map([[pointers[0], fetchedProfile]]))
+              ;(mockCatalyst.convertLambdasProfileToEntity as jest.Mock).mockReturnValueOnce(
+                createProfileEntity({
+                  id: entityId,
+                  timestamp: 1000,
+                  pointers: [pointers[0]],
+                  metadata: fetchedProfile
+                })
+              )
+
+              await component.start?.(createStartOptions())
+              await jest.advanceTimersByTimeAsync(0)
+            })
+
+            it('should replace the cached profile of the same deployment with the unclaimed name', () => {
+              expect(mockProfilesCache.setManyIfNotOlder).toHaveBeenCalledWith([
+                expect.objectContaining({
+                  id: entityId,
+                  timestamp: 1000,
+                  metadata: expect.objectContaining({
+                    avatars: [expect.objectContaining({ name: 'Brai', hasClaimedName: false })]
+                  })
+                })
+              ])
+            })
+
+            it('should replace the stored profile of the same deployment with the unclaimed name', () => {
+              expect(mockDb.bulkUpsertProfilesIfNotOlder).toHaveBeenCalledWith([
+                expect.objectContaining({
+                  id: entityId,
+                  pointer: pointers[0],
+                  timestamp: 1000,
+                  metadata: expect.objectContaining({
+                    avatars: [expect.objectContaining({ hasClaimedName: false })]
+                  })
+                })
+              ])
+            })
+          })
+
+          describe('and the stored profile omits hasClaimedName while lambdas reports it as false', () => {
+            beforeEach(async () => {
+              const storedAvatar = (storedEntity.metadata as Profile).avatars[0]
+              const { hasClaimedName: _omitted, ...avatarWithoutClaim } = storedAvatar
+              storedEntity = { ...storedEntity, metadata: { avatars: [avatarWithoutClaim] } }
+              const fetchedProfile = createTestProfile({
+                timestamp: 1000,
+                avatars: [
+                  createFullAvatar({
+                    userId: pointers[0],
+                    hasClaimedName: false,
+                    avatar: createAvatarInfo({
+                      wearables: ['urn:decentraland:matic:collections-v2:0x1:0'],
+                      emotes: [{ urn: 'urn:decentraland:matic:collections-v2:0x2:0', slot: 0 }]
+                    })
+                  })
+                ]
+              })
+              ;(mockProfilesCache.getAllPointers as jest.Mock).mockReturnValueOnce(pointers)
+              ;(mockProfilesCache.getMany as jest.Mock).mockReturnValueOnce(new Map([[pointers[0], storedEntity]]))
+              ;(mockCatalyst.getProfiles as jest.Mock).mockResolvedValueOnce(new Map([[pointers[0], fetchedProfile]]))
+
+              await component.start?.(createStartOptions())
+              await jest.advanceTimersByTimeAsync(0)
+            })
+
+            it('should not treat the missing flag as an ownership change', () => {
+              expect(mockProfilesCache.setManyIfNotOlder).not.toHaveBeenCalled()
+              expect(mockDb.bulkUpsertProfilesIfNotOlder).not.toHaveBeenCalled()
             })
           })
 
@@ -434,8 +539,8 @@ describe('ownership validator job', () => {
             })
 
             it('should not update the profile in cache or db', () => {
-              expect(mockProfilesCache.setManyIfNewer).not.toHaveBeenCalled()
-              expect(mockDb.bulkUpsertProfilesIfNewer).not.toHaveBeenCalled()
+              expect(mockProfilesCache.setManyIfNotOlder).not.toHaveBeenCalled()
+              expect(mockDb.bulkUpsertProfilesIfNotOlder).not.toHaveBeenCalled()
             })
           })
         })
@@ -674,8 +779,8 @@ describe('ownership validator job', () => {
       })
 
       it('should not update any profiles', () => {
-        expect(mockProfilesCache.setManyIfNewer).not.toHaveBeenCalled()
-        expect(mockDb.bulkUpsertProfilesIfNewer).not.toHaveBeenCalled()
+        expect(mockProfilesCache.setManyIfNotOlder).not.toHaveBeenCalled()
+        expect(mockDb.bulkUpsertProfilesIfNotOlder).not.toHaveBeenCalled()
       })
 
       it('should continue processing and not crash', async () => {
