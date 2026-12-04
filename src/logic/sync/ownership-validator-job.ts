@@ -151,18 +151,23 @@ export async function createOwnershipValidatorJob(
     }
   }
 
-  /** A newer deployment is written as `main` always did: newer-only, in the cache and in the database. */
+  /** Persist a newer deployment, reconciling ownership if another worker already stored it. */
   async function writeNewerDeployments(entities: Entity[]): Promise<number> {
     if (entities.length === 0) {
       return 0
     }
 
-    // The cache is newer-only on its own, and must move even when another worker already stored the
-    // deployment and the database write below changes nothing
-    profilesCache.setManyIfNewer(entities)
-
     try {
-      return (await db.bulkUpsertProfilesIfNewer(entities.map(prepareDbEntity))).length
+      const profiles = entities.map(prepareDbEntity)
+      const insertedPointers = await db.bulkUpsertProfilesIfNewer(profiles)
+      const inserted = new Set(insertedPointers.map((pointer) => pointer.toLowerCase()))
+      const skipped = profiles.filter((profile) => !inserted.has(profile.pointer))
+      const reconciledPointers = skipped.length > 0 ? await db.updateProfilesMetadataOfSameDeployment(skipped) : []
+
+      // Publish even if a different or newer database deployment rejected reconciliation. If either
+      // write throws, keep the old cache entry so the next cycle rediscovers and retries the work.
+      profilesCache.setManyIfNewer(entities)
+      return insertedPointers.length + reconciledPointers.length
     } catch (error: any) {
       logger.error('Failed to bulk upsert profiles', { error: error.message, profileCount: entities.length })
       return 0

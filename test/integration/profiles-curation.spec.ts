@@ -1,6 +1,6 @@
 import { Sync } from '../../src/types'
 import { test } from '../components'
-import { createAvatar, createProfileDbEntity } from '../unit/mocks/data/profiles'
+import { createAvatar, createAvatarInfo, createFullAvatar, createProfileDbEntity } from '../unit/mocks/data/profiles'
 
 function withClaimedName(profile: Sync.ProfileDbEntity, hasClaimedName: boolean): Sync.ProfileDbEntity {
   return {
@@ -42,7 +42,7 @@ test('curated profile writes', async function ({ components }) {
         ])
       })
 
-      it('should replace the avatars and keep the stored content and the rest of the metadata', async function () {
+      it('should patch ownership and keep the stored content and the rest of the metadata', async function () {
         const row = await components.db.getProfileByPointer(pointer)
 
         expect(updatedPointers).toEqual([pointer])
@@ -113,6 +113,88 @@ test('curated profile writes', async function ({ components }) {
     it('should not insert one', async function () {
       expect(updatedPointers).toEqual([])
       expect(await components.db.getProfileByPointer(pointer)).toBeNull()
+    })
+  })
+
+  describe('when cached avatars were rebuilt with snapshot URLs and different unrelated details', function () {
+    let stored: Sync.ProfileDbEntity
+    let curated: Sync.ProfileDbEntity
+
+    beforeEach(async function () {
+      stored = createProfileDbEntity({
+        id: 'bafkreistored',
+        pointer,
+        timestamp: 1000,
+        content,
+        metadata: {
+          deployedOnly: 'kept',
+          avatars: [0, 1].map((index) =>
+            createFullAvatar({
+              name: `deployed-${index}`,
+              description: `description-${index}`,
+              hasClaimedName: true,
+              avatar: createAvatarInfo({
+                snapshots: { face256: `face-hash-${index}`, body: `body-hash-${index}` },
+                wearables: ['urn:decentraland:matic:collections-v2:0x1:0'],
+                emotes: [{ urn: 'urn:decentraland:matic:collections-v2:0x2:0', slot: index }]
+              })
+            })
+          )
+        }
+      })
+      curated = {
+        ...stored,
+        content: [],
+        metadata: {
+          avatars: [0, 1].map((index) =>
+            createFullAvatar({
+              name: `rebuilt-${index}`,
+              hasClaimedName: false,
+              avatar: createAvatarInfo({
+                wearables: index === 0 ? [] : ['urn:decentraland:matic:collections-v2:0x3:0'],
+                emotes: index === 0 ? [{ urn: 'urn:decentraland:matic:collections-v2:0x4:0', slot: 2 }] : []
+              })
+            })
+          )
+        }
+      }
+      await components.db.upsertProfileIfNewer(stored)
+    })
+
+    it('should merge only the ownership fields of every deployed avatar', async function () {
+      expect(await components.db.updateProfilesMetadataOfSameDeployment([curated])).toEqual([pointer])
+
+      const row = await components.db.getProfileByPointer(pointer)
+
+      expect(row).toEqual({
+        id: stored.id,
+        pointer,
+        timestamp: stored.timestamp,
+        content: stored.content,
+        localTimestamp: expect.any(Number),
+        metadata: {
+          ...stored.metadata,
+          avatars: stored.metadata.avatars.map((avatar, index) => ({
+            ...avatar,
+            hasClaimedName: false,
+            avatar: {
+              ...avatar.avatar,
+              wearables: curated.metadata.avatars[index].avatar.wearables,
+              emotes: curated.metadata.avatars[index].avatar.emotes
+            }
+          }))
+        }
+      })
+    })
+
+    it('should preserve deployed avatars missing from the ownership response', async function () {
+      curated.metadata.avatars = curated.metadata.avatars.slice(0, 1)
+      await components.db.updateProfilesMetadataOfSameDeployment([curated])
+
+      const row = await components.db.getProfileByPointer(pointer)
+
+      expect(row?.metadata.avatars).toHaveLength(2)
+      expect(row?.metadata.avatars[1]).toEqual(stored.metadata.avatars[1])
     })
   })
 

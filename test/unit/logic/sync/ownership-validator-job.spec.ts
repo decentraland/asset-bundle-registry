@@ -22,6 +22,9 @@ import { createProfileSanitizerComponent } from '../../../../src/logic/sync/prof
 import { createProfileEntity, createAvatarInfo, createFullAvatar } from '../../mocks/data/profiles'
 import { createTestMetricsComponent } from '@dcl/metrics'
 import { metricDeclarations } from '../../../../src/metrics'
+import { createNormalizedLRUCache } from '../../../../src/adapters/lru-cache'
+import { createProfilesCacheComponent } from '../../../../src/logic/sync/profiles-cache'
+import { Sync } from '../../../../src/types'
 
 const FIVE_MINUTES_MS = 5 * 60 * 1000 // 5 minutes
 
@@ -79,6 +82,96 @@ describe('ownership validator job', () => {
     }
     jest.clearAllMocks()
     jest.useRealTimers()
+  })
+
+  describe('when the cache trails a deployment already in the database', () => {
+    const pointer = '0x1234567890123456789012345678901234567890'
+    let stored: Sync.ProfileDbEntity
+    let fetched: Entity
+    let upsert: jest.Mock
+    let reconcile: jest.Mock
+
+    beforeEach(async () => {
+      mockProfilesCache = createProfilesCacheComponent(createNormalizedLRUCache<Sync.CacheEntry>({ maxItems: 10 }), {
+        metrics: mockMetrics
+      })
+      mockProfilesCache.setIfNewer(pointer, createProfileEntity({ timestamp: 1000, pointers: [pointer] }))
+      const sanitizedAvatar = createFullAvatar({ userId: pointer, hasClaimedName: false }, 'bafkreinewer')
+      fetched = createProfileEntity({
+        id: 'bafkreinewer',
+        timestamp: 2000,
+        pointers: [pointer],
+        metadata: { avatars: [sanitizedAvatar] }
+      })
+      stored = {
+        ...fetched,
+        pointer,
+        localTimestamp: 1,
+        metadata: {
+          avatars: [
+            {
+              ...sanitizedAvatar,
+              hasClaimedName: true,
+              avatar: {
+                ...sanitizedAvatar.avatar,
+                wearables: ['urn:decentraland:matic:collections-v2:0x1:0'],
+                emotes: [{ urn: 'urn:decentraland:matic:collections-v2:0x2:0', slot: 0 }]
+              }
+            }
+          ]
+        }
+      }
+      ;(mockCatalyst.getProfiles as jest.Mock).mockResolvedValue(
+        new Map([[pointer, { ...fetched.metadata, timestamp: fetched.timestamp }]])
+      )
+      ;(mockCatalyst.convertLambdasProfileToEntity as jest.Mock).mockReturnValue(fetched)
+      upsert = mockDb.bulkUpsertProfilesIfNewer as jest.Mock
+      upsert.mockImplementation(async () => [])
+      reconcile = mockDb.updateProfilesMetadataOfSameDeployment as jest.Mock
+      reconcile.mockImplementation(async ([profile]: Sync.ProfileDbEntity[]) => {
+        stored = { ...stored, metadata: profile.metadata }
+        return [pointer]
+      })
+      component = await createOwnershipValidatorJob({
+        logs: mockLogs,
+        config: mockConfig,
+        catalyst: mockCatalyst,
+        profilesCache: mockProfilesCache,
+        profileSanitizer,
+        db: mockDb,
+        metrics: mockMetrics
+      })
+    })
+
+    it('should correct ownership in the database and advance the cache across two cycles', async () => {
+      await component.start?.(createStartOptions())
+      await jest.advanceTimersByTimeAsync(0)
+      expect(mockProfilesCache.get(pointer)).toEqual(fetched)
+
+      await jest.advanceTimersByTimeAsync(FIVE_MINUTES_MS + 1000)
+
+      expect(stored.metadata.avatars[0]).toEqual(
+        expect.objectContaining({
+          hasClaimedName: false,
+          avatar: expect.objectContaining({ wearables: [], emotes: [] })
+        })
+      )
+      expect(reconcile).toHaveBeenCalledTimes(1)
+    })
+
+    it.each(['upsert', 'reconciliation'])('should retry a failed %s on the next cycle', async (failure) => {
+      ;(failure === 'upsert' ? upsert : reconcile).mockRejectedValueOnce(new Error('database unavailable'))
+
+      await component.start?.(createStartOptions())
+      await jest.advanceTimersByTimeAsync(0)
+      await jest.advanceTimersByTimeAsync(FIVE_MINUTES_MS + 1000)
+
+      expect(stored.metadata.avatars[0].hasClaimedName).toBe(false)
+      expect(stored.metadata.avatars[0].avatar.wearables).toEqual([])
+      expect(stored.metadata.avatars[0].avatar.emotes).toEqual([])
+      expect(upsert).toHaveBeenCalledTimes(2)
+      expect(mockProfilesCache.get(pointer)).toEqual(fetched)
+    })
   })
 
   describe('when the component starts', () => {

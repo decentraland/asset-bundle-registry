@@ -587,11 +587,10 @@ export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent
   }
 
   /**
-   * Replaces the avatars of rows that still hold the given deployment (same pointer, entity id and
-   * timestamp), which is what curating a profile changes: the deployment stays, what its owner still holds
-   * does not. Nothing else is touched, so a row stored in full keeps its content and the rest of its
-   * metadata, a row holding another deployment is left alone and no row is inserted. Returns the pointers
-   * whose row was updated.
+   * Merges only ownership fields into each stored avatar of the matching deployment (same pointer,
+   * entity id and timestamp). Cached avatars may have been rebuilt from lambdas, so all unrelated
+   * fields, including deployed snapshot hashes, must come from the database row. Other deployments
+   * are left alone and no row is inserted. Returns the pointers whose row was updated.
    */
   async function updateProfilesMetadataOfSameDeployment(profiles: Sync.ProfileDbEntity[]): Promise<string[]> {
     if (profiles.length === 0) {
@@ -601,7 +600,21 @@ export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent
     const query = SQL`
       UPDATE profiles
       SET
-        metadata = jsonb_set(profiles.metadata, '{avatars}', curated.metadata -> 'avatars'),
+        metadata = jsonb_set(profiles.metadata, '{avatars}', (
+          SELECT COALESCE(jsonb_agg(
+            CASE WHEN sanitized.avatar IS NULL THEN deployed.avatar
+            ELSE deployed.avatar || jsonb_build_object(
+              'hasClaimedName', COALESCE(sanitized.avatar -> 'hasClaimedName', 'false'::jsonb),
+              'avatar', COALESCE(deployed.avatar -> 'avatar', '{}'::jsonb) || jsonb_build_object(
+                'wearables', COALESCE(sanitized.avatar -> 'avatar' -> 'wearables', '[]'::jsonb),
+                'emotes', COALESCE(sanitized.avatar -> 'avatar' -> 'emotes', '[]'::jsonb)
+              )
+            ) END ORDER BY deployed.ordinal
+          ), '[]'::jsonb)
+          FROM jsonb_array_elements(profiles.metadata -> 'avatars') WITH ORDINALITY AS deployed(avatar, ordinal)
+          LEFT JOIN jsonb_array_elements(curated.metadata -> 'avatars') WITH ORDINALITY AS sanitized(avatar, ordinal)
+            ON deployed.ordinal = sanitized.ordinal
+        )),
         local_timestamp = curated.local_timestamp
       FROM UNNEST(
         ${profiles.map((profile) => profile.pointer.toLowerCase())}::varchar[],
