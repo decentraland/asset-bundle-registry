@@ -85,4 +85,27 @@ test('GET /entities/status with a scene signer', function ({ components }) {
     expect(response.status).toBe(200)
     expect(parsedResponse).toEqual([])
   })
+
+  it('should reject a request carrying the explorer comms-handshake intent', async function () {
+    // The explorer auto-signs this intent on every realm connect; this service never reads `intent`
+    // and no deliberate caller here sends it, so the gate refuses it before signature verification,
+    // the same 400 a scene signer gets.
+    const metadata = { signer: 'dcl:explorer', intent: 'dcl:explorer:comms-handshake' }
+    const response = await fetchLocally('GET', '/entities/status', identity, undefined, metadata)
+    const parsedResponse = await response.json()
+
+    expect(response.status).toBe(400)
+    expect(parsedResponse.error).toMatch(/^Invalid metadata content: /)
+  })
+
+  it('should authenticate a request whose metadata carries a different, deliberate intent', async function () {
+    // The guard refuses one ambient intent, not every request carrying an intent: a deliberate caller
+    // reaches the handler, which reports no registries for this freshly generated identity.
+    const metadata = { signer: 'dcl:explorer', intent: 'dcl:builder:change-permissions' }
+    const response = await fetchLocally('GET', '/entities/status', identity, undefined, metadata)
+    const parsedResponse = await response.json()
+
+    expect(response.status).toBe(200)
+    expect(parsedResponse).toEqual([])
+  })
 })
