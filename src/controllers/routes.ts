@@ -14,6 +14,10 @@ import { getWorldManifestHandler } from './handlers/get-world-manifest'
 import { getDenylistHandler } from './handlers/get-denylist'
 import { postDenylistEntryHandler } from './handlers/post-denylist-entry'
 import { deleteDenylistEntryHandler } from './handlers/delete-denylist-entry'
+import { declaresCommsHandshakeIntent } from '../logic/signed-fetch-metadata'
+
+// Built once: the predicate refuses a non-canonical signer rather than folding it, so it is safe to reuse.
+const refuseSceneSigner = rejectIfSigner('decentraland-kernel-scene')
 
 export async function setupRouter(globalContext: GlobalContext): Promise<Router<GlobalContext>> {
   const router = new Router<GlobalContext>()
@@ -27,8 +31,10 @@ export async function setupRouter(globalContext: GlobalContext): Promise<Router<
       message: 'This endpoint requires a signed fetch request. See ADR-44.'
     }),
     // Refuses scene-signed requests, and refuses a `signer` that is not already canonical rather
-    // than comparing it — a padded or re-cased value would otherwise read as "not a scene".
-    metadataValidator: rejectIfSigner('decentraland-kernel-scene')
+    // than comparing it — a padded or re-cased value would otherwise read as "not a scene". Also
+    // refuses the explorer's ambient comms-handshake intent, which no deliberate caller here sends
+    // and this service never reads; the intent check folds key and value for the same reason.
+    metadataValidator: (metadata) => refuseSceneSigner(metadata) && !declaresCommsHandshakeIntent(metadata)
   })
 
   router.get('/status', getStatusHandler)
