@@ -109,6 +109,81 @@ describe('profiles cache', () => {
     })
   })
 
+  describe('when replacing a cached profile with setManyIfNewerOrSameEntity', () => {
+    let cached: Entity
+
+    beforeEach(() => {
+      cached = createProfileEntity({ id: 'cached', timestamp: 2, pointers: ['0xabc'] })
+      cacheMock.get.mockReturnValue({ profile: cached, localTimestamp: 1 })
+    })
+
+    describe('and the incoming profile is the same deployment', () => {
+      let curated: Entity
+
+      beforeEach(() => {
+        curated = createProfileEntity({ id: 'cached', timestamp: 2, pointers: ['0xABC'] })
+        component.setManyIfNewerOrSameEntity([curated])
+      })
+
+      it('should replace the cached entry under the lowercased pointer', () => {
+        expect(cacheMock.set).toHaveBeenCalledWith('0xabc', { profile: curated, localTimestamp: expect.any(Number) })
+      })
+    })
+
+    describe('and the incoming profile has a newer timestamp', () => {
+      let newer: Entity
+
+      beforeEach(() => {
+        newer = createProfileEntity({ id: 'newer', timestamp: 3, pointers: ['0xabc'] })
+        component.setManyIfNewerOrSameEntity([newer])
+      })
+
+      it('should replace the cached entry', () => {
+        expect(cacheMock.set).toHaveBeenCalledWith('0xabc', { profile: newer, localTimestamp: expect.any(Number) })
+      })
+    })
+
+    describe('and the incoming profile is another deployment with the same timestamp', () => {
+      beforeEach(() => {
+        component.setManyIfNewerOrSameEntity([createProfileEntity({ id: 'other', timestamp: 2, pointers: ['0xabc'] })])
+      })
+
+      it('should keep the cached entry', () => {
+        expect(cacheMock.set).not.toHaveBeenCalled()
+      })
+    })
+
+    describe('and the incoming profile is older than the cached one', () => {
+      beforeEach(() => {
+        component.setManyIfNewerOrSameEntity([createProfileEntity({ id: 'older', timestamp: 1, pointers: ['0xabc'] })])
+      })
+
+      it('should keep the cached entry', () => {
+        expect(cacheMock.set).not.toHaveBeenCalled()
+      })
+    })
+
+    describe('and the incoming profile has no pointers', () => {
+      beforeEach(() => {
+        component.setManyIfNewerOrSameEntity([createProfileEntity({ id: 'no-pointer', timestamp: 3, pointers: [] })])
+      })
+
+      it('should not write anything', () => {
+        expect(cacheMock.set).not.toHaveBeenCalled()
+      })
+    })
+
+    describe('and the same-timestamp profile is written with setManyIfNewer instead', () => {
+      beforeEach(() => {
+        component.setManyIfNewer([createProfileEntity({ id: 'cached', timestamp: 2, pointers: ['0xabc'] })])
+      })
+
+      it('should keep the cached entry, so a sync write cannot undo a curation', () => {
+        expect(cacheMock.set).not.toHaveBeenCalled()
+      })
+    })
+  })
+
   describe('when there are multiple values in the cache', () => {
     let idPresent1: string
     let idPresent2: string

@@ -77,6 +77,28 @@ export function createProfilesCacheComponent(
     }
   }
 
+  /**
+   * Like `setManyIfNewer`, but also replaces the entry of the same deployment (same timestamp and entity
+   * id). Curating a profile keeps its deployment and changes what it carries, so a newer-only write
+   * would drop it; another deployment with the same timestamp is never replaced.
+   */
+  function setManyIfNewerOrSameEntity(profiles: Entity[]): void {
+    for (const profile of profiles) {
+      if (profile.pointers.length === 0) {
+        continue
+      }
+
+      const key = profile.pointers[0].toLowerCase()
+      const existing = cache.get(key)?.profile
+      const isNewer = !existing || existing.timestamp < profile.timestamp
+      const isSameEntity = existing?.timestamp === profile.timestamp && existing.id === profile.id
+
+      if (isNewer || isSameEntity) {
+        cache.set(key, { profile, localTimestamp: Date.now() })
+      }
+    }
+  }
+
   function has(pointer: string): boolean {
     return cache.has(pointer.toLowerCase())
   }
@@ -90,6 +112,7 @@ export function createProfilesCacheComponent(
     getMany,
     setIfNewer,
     setManyIfNewer,
+    setManyIfNewerOrSameEntity,
     has,
     getAllPointers
   }

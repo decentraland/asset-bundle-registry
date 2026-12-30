@@ -125,6 +125,7 @@ export interface IDbComponent {
   // profiles
   upsertProfileIfNewer(profile: Sync.ProfileDbEntity): Promise<boolean>
   bulkUpsertProfilesIfNewer(profiles: Sync.ProfileDbEntity[]): Promise<string[]>
+  updateProfilesMetadataOfSameDeployment(profiles: Sync.ProfileDbEntity[]): Promise<string[]>
   getProfileByPointer(pointer: string): Promise<Sync.ProfileDbEntity | null>
   getProfilesByPointers(pointers: string[]): Promise<Sync.ProfileDbEntity[]>
   getLatestProfileTimestamp(): Promise<number | null>
@@ -249,6 +250,7 @@ export interface IProfilesCacheComponent {
   getMany(pointers: string[]): Map<string, Entity>
   setIfNewer(pointer: string, profile: Entity): boolean
   setManyIfNewer(profiles: Entity[]): void
+  setManyIfNewerOrSameEntity(profiles: Entity[]): void
   has(pointer: string): boolean
   getAllPointers(): string[]
 }

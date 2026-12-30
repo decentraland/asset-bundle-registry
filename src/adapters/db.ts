@@ -27,6 +27,14 @@ type QueryExecutor = {
   query: <T>(query: SQLStatement) => Promise<{ rows: T[]; rowCount: number | null }>
 }
 
+/**
+ * `pg` returns `bigint` columns as strings, while a profile's timestamps are numbers everywhere else
+ * (Catalyst, lambdas, the API contract). Millisecond timestamps fit in a double without loss.
+ */
+function toProfileDbEntity(row: Sync.ProfileDbEntity): Sync.ProfileDbEntity {
+  return { ...row, timestamp: Number(row.timestamp), localTimestamp: Number(row.localTimestamp) }
+}
+
 export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent {
   async function getSortedRegistriesByOwner(owner: EthAddress): Promise<Registry.DbEntity[]> {
     const query: SQLStatement = SQL`
@@ -578,6 +586,54 @@ export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent
     return result.rows.map((row) => row.pointer)
   }
 
+  /**
+   * Merges only ownership fields into each stored avatar of the matching deployment (same pointer,
+   * entity id and timestamp). Cached avatars may have been rebuilt from lambdas, so all unrelated
+   * fields, including deployed snapshot hashes, must come from the database row. Other deployments
+   * are left alone and no row is inserted. Returns the pointers whose row was updated.
+   */
+  async function updateProfilesMetadataOfSameDeployment(profiles: Sync.ProfileDbEntity[]): Promise<string[]> {
+    if (profiles.length === 0) {
+      return []
+    }
+
+    const query = SQL`
+      UPDATE profiles
+      SET
+        metadata = jsonb_set(profiles.metadata, '{avatars}', (
+          SELECT COALESCE(jsonb_agg(
+            CASE WHEN sanitized.avatar IS NULL THEN deployed.avatar
+            ELSE deployed.avatar || jsonb_build_object(
+              'hasClaimedName', COALESCE(sanitized.avatar -> 'hasClaimedName', 'false'::jsonb),
+              'avatar', COALESCE(deployed.avatar -> 'avatar', '{}'::jsonb) || jsonb_build_object(
+                'wearables', COALESCE(sanitized.avatar -> 'avatar' -> 'wearables', '[]'::jsonb),
+                'emotes', COALESCE(sanitized.avatar -> 'avatar' -> 'emotes', '[]'::jsonb)
+              )
+            ) END ORDER BY deployed.ordinal
+          ), '[]'::jsonb)
+          FROM jsonb_array_elements(profiles.metadata -> 'avatars') WITH ORDINALITY AS deployed(avatar, ordinal)
+          LEFT JOIN jsonb_array_elements(curated.metadata -> 'avatars') WITH ORDINALITY AS sanitized(avatar, ordinal)
+            ON deployed.ordinal = sanitized.ordinal
+        )),
+        local_timestamp = curated.local_timestamp
+      FROM UNNEST(
+        ${profiles.map((profile) => profile.pointer.toLowerCase())}::varchar[],
+        ${profiles.map((profile) => profile.id)}::varchar[],
+        ${profiles.map((profile) => profile.timestamp)}::bigint[],
+        ${profiles.map((profile) => JSON.stringify(profile.metadata))}::jsonb[],
+        ${profiles.map((profile) => profile.localTimestamp)}::bigint[]
+      ) AS curated(pointer, id, timestamp, metadata, local_timestamp)
+      WHERE
+        profiles.pointer = curated.pointer
+        AND profiles.id = curated.id
+        AND profiles.timestamp = curated.timestamp
+      RETURNING profiles.pointer
+    `
+
+    const result = await pg.query<{ pointer: string }>(query)
+    return result.rows.map((row) => row.pointer)
+  }
+
   async function getProfileByPointer(pointer: string): Promise<Sync.ProfileDbEntity | null> {
     const query = SQL`
       SELECT
@@ -590,7 +646,7 @@ export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent
     `
 
     const result = await pg.query<Sync.ProfileDbEntity>(query)
-    return result.rows[0] || null
+    return result.rows[0] ? toProfileDbEntity(result.rows[0]) : null
   }
 
   async function getProfilesByPointers(pointers: string[]): Promise<Sync.ProfileDbEntity[]> {
@@ -609,7 +665,7 @@ export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent
     `
 
     const result = await pg.query<Sync.ProfileDbEntity>(query)
-    return result.rows
+    return result.rows.map(toProfileDbEntity)
   }
 
   async function getLatestProfileTimestamp(): Promise<number | null> {
@@ -1507,6 +1563,7 @@ export function createDbAdapter({ pg }: Pick<AppComponents, 'pg'>): IDbComponent
     getHistoricalRegistryById,
     upsertProfileIfNewer,
     bulkUpsertProfilesIfNewer,
+    updateProfilesMetadataOfSameDeployment,
     getProfileByPointer,
     getProfilesByPointers,
     getLatestProfileTimestamp,
